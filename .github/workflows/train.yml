@@ -91,6 +91,7 @@ jobs:
           .tflite_venv/bin/pip install --quiet --upgrade pip
           .tflite_venv/bin/pip install --quiet \
             "tensorflow-cpu==2.19.0" \
+            "tf_keras==2.19.0" \
             "ml-dtypes>=0.5.1,<1.0.0" \
             "numpy>=1.26.0,<2.2.0" \
             onnx \
@@ -98,6 +99,7 @@ jobs:
             onnx2tf \
             onnx-graphsurgeon \
             sng4onnx \
+            ai-edge-litert \
             psutil \
             scipy \
             pyyaml \
