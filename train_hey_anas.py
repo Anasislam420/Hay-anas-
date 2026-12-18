@@ -174,6 +174,11 @@ def _decode_audio_to_int16(audio_entry: dict) -> tuple[np.ndarray, int]:
     raw_path = audio_entry.get("path")
     if raw_bytes is not None:
         data, sr = sf.read(io.BytesIO(raw_bytes), dtype="float32", always_2d=False)
+    elif raw_path and str(raw_path).startswith("hf://"):
+        from huggingface_hub import HfFileSystem
+
+        with HfFileSystem().open(str(raw_path), "rb") as hf_file:
+            data, sr = sf.read(io.BytesIO(hf_file.read()), dtype="float32", always_2d=False)
     elif raw_path:
         data, sr = sf.read(raw_path, dtype="float32", always_2d=False)
     else:
