@@ -771,20 +771,25 @@ def try_convert_tflite(onnx_path: Path, tflite_path: Path, strict: bool = False)
     input_name = ort_sess.get_inputs()[0].name
 
     if shutil.which("onnx2tf"):
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            res = subprocess.run(
-                ["onnx2tf", "-i", str(onnx_path), "-o", tmp_dir, "-kat", input_name, "-osd"],
-                capture_output=True,
-                text=True,
-            )
-            if res.returncode == 0:
-                candidates = sorted(Path(tmp_dir).glob("*float32.tflite")) or sorted(Path(tmp_dir).glob("*.tflite"))
-                if candidates:
-                    shutil.copy2(candidates[0], tflite_path)
-                    _verify_tflite_matches_onnx(onnx_path, tflite_path)
-                    logger.info("Converted TFLite model via onnx2tf: %s", tflite_path)
-                    return True
-            logger.warning("onnx2tf conversion did not succeed: %s", res.stderr.strip())
+        for shape_flag in ("-kt", "-k", "-kat"):
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                res = subprocess.run(
+                    ["onnx2tf", "-i", str(onnx_path), "-o", tmp_dir, shape_flag, input_name, "-osd"],
+                    capture_output=True,
+                    text=True,
+                )
+                if res.returncode == 0:
+                    candidates = sorted(Path(tmp_dir).glob("*float32.tflite")) or sorted(Path(tmp_dir).glob("*.tflite"))
+                    if candidates:
+                        shutil.copy2(candidates[0], tflite_path)
+                        try:
+                            _verify_tflite_matches_onnx(onnx_path, tflite_path)
+                            logger.info("Converted TFLite model via onnx2tf (%s): %s", shape_flag, tflite_path)
+                            return True
+                        except Exception as exc:
+                            logger.warning("onnx2tf (%s) verification failed: %s", shape_flag, exc)
+                else:
+                    logger.warning("onnx2tf (%s) failed: %s", shape_flag, res.stderr.strip())
 
     try:
         from openwakeword.train import convert_onnx_to_tflite
