@@ -135,13 +135,81 @@ def slice_wav_segments(
     return saved
 
 
+def split_utterances_on_silence(
+    wav_path: Path,
+    output_dir: Path,
+    prefix: str,
+    min_silence_len_ms: int = 250,
+    keep_silence_ms: int = 150,
+    min_clip_ms: int = 350,
+    max_clip_ms: int = 2500,
+) -> list[Path]:
+    """Detect silence using pydub and split a long recording into clean 16 kHz mono WAV utterances."""
+    from pydub import AudioSegment
+    from pydub.silence import split_on_silence
+
+    audio = AudioSegment.from_wav(str(wav_path))
+    audio = audio.set_frame_rate(SAMPLE_RATE).set_channels(1).set_sample_width(2)
+
+    if len(audio) < min_clip_ms:
+        return []
+
+    # Adaptive silence threshold between speech and background floor.
+    thresh = min(-28.0, max(-45.0, float(audio.dBFS) - 14.0)) if audio.dBFS != float("-inf") else -40.0
+
+    chunks = split_on_silence(
+        audio,
+        min_silence_len=min_silence_len_ms,
+        silence_thresh=thresh,
+        keep_silence=keep_silence_ms,
+    )
+
+    if not chunks:
+        # Fallback to whole clip if it is a single short utterance with no silence gaps.
+        chunks = [audio]
+
+    # Re-split any overly long chunk where two utterances had a very brief pause.
+    refined_chunks: list[AudioSegment] = []
+    for chunk in chunks:
+        if len(chunk) <= max_clip_ms:
+            refined_chunks.append(chunk)
+            continue
+        sub_thresh = min(-24.0, max(-40.0, float(chunk.dBFS) - 10.0)) if chunk.dBFS != float("-inf") else thresh
+        sub_chunks = split_on_silence(
+            chunk,
+            min_silence_len=140,
+            silence_thresh=sub_thresh,
+            keep_silence=120,
+        )
+        if len(sub_chunks) > 1:
+            refined_chunks.extend(sub_chunks)
+        else:
+            # Cap oversized chunk to 2s overlapping segments so openWakeWord won't truncate mid-word.
+            for start_ms in range(0, len(chunk) - 1000, 1000):
+                refined_chunks.append(chunk[start_ms:start_ms + 2000])
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    saved: list[Path] = []
+    for idx, chunk in enumerate(refined_chunks):
+        if len(chunk) < min_clip_ms:
+            continue
+        if chunk.dBFS == float("-inf") or chunk.dBFS < -45.0:
+            continue
+        chunk = chunk.set_frame_rate(SAMPLE_RATE).set_channels(1).set_sample_width(2)
+        out_path = output_dir / f"{prefix}_utt{idx:04d}.wav"
+        chunk.export(str(out_path), format="wav", parameters=["-ar", str(SAMPLE_RATE), "-ac", "1", "-c:a", "pcm_s16le"])
+        saved.append(out_path)
+    return saved
+
+
 def prepare_real_audio(
     raw_dir: Path,
     sliced_dir: Path,
     tmp_wav_dir: Path,
     label: str,
+    use_silence_split: bool = False,
 ) -> list[Path]:
-    """Convert raw audio files with ffmpeg and slice them into 2s overlapping WAVs."""
+    """Convert raw audio files with ffmpeg and split/slice them into 16 kHz mono WAVs."""
     raw_files = find_audio_files(raw_dir)
     if sliced_dir.exists():
         shutil.rmtree(sliced_dir)
@@ -156,15 +224,18 @@ def prepare_real_audio(
         return []
 
     all_segments: list[Path] = []
-    for idx, src in enumerate(tqdm(raw_files, desc=f"Converting & slicing {label}")):
+    for idx, src in enumerate(tqdm(raw_files, desc=f"Converting & splitting {label}")):
         converted = tmp_wav_dir / f"{idx:04d}_{src.stem}.wav"
         if not convert_to_16k_mono_wav(src, converted):
             continue
-        segs = slice_wav_segments(converted, sliced_dir, prefix=f"{idx:04d}_{src.stem}")
+        if use_silence_split:
+            segs = split_utterances_on_silence(converted, sliced_dir, prefix=f"{idx:04d}_{src.stem}")
+        else:
+            segs = slice_wav_segments(converted, sliced_dir, prefix=f"{idx:04d}_{src.stem}")
         all_segments.extend(segs)
 
     shutil.rmtree(tmp_wav_dir, ignore_errors=True)
-    logger.info("Prepared %d 2s segments in %s from %d raw files.", len(all_segments), sliced_dir, len(raw_files))
+    logger.info("Prepared %d clips in %s from %d raw files.", len(all_segments), sliced_dir, len(raw_files))
     return all_segments
 
 
@@ -667,12 +738,14 @@ def main() -> None:
         root / "real_positive_hey_anas",
         tmp_dir / "pos",
         label="positive (Hey Anas)",
+        use_silence_split=True,
     )
     real_neg = prepare_real_audio(
         args.raw_neg,
         root / "real_negative_bengali",
         tmp_dir / "neg",
         label="negative (Bengali / hard negatives)",
+        use_silence_split=True,
     )
     shutil.rmtree(tmp_dir, ignore_errors=True)
 
