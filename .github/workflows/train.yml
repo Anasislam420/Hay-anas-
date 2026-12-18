@@ -85,11 +85,26 @@ jobs:
             --n-samples-val "${{ inputs.n_samples_val || '400' }}" \
             --steps "${{ inputs.steps || '25000' }}"
 
-      - name: Convert ONNX model to TFLite (best effort)
-        continue-on-error: true
+      - name: Convert ONNX model to TFLite
         run: |
-          pip install --quiet "tensorflow-cpu==2.15.1" "tf_keras==2.15.1" onnx2tf onnx-graphsurgeon sng4onnx psutil ai-edge-litert || true
-          python -c "from pathlib import Path; from train_hey_anas import try_convert_tflite; try_convert_tflite(Path('output_model/hey_anas.onnx'), Path('output_model/hey_anas.tflite'))"
+          python -m venv .tflite_venv
+          .tflite_venv/bin/pip install --quiet --upgrade pip
+          .tflite_venv/bin/pip install --quiet \
+            "tensorflow-cpu==2.19.0" \
+            "ml-dtypes>=0.5.1,<1.0.0" \
+            "numpy>=1.26.0,<2.2.0" \
+            onnx \
+            onnxruntime \
+            onnx2tf \
+            onnx-graphsurgeon \
+            sng4onnx \
+            psutil \
+            scipy \
+            pyyaml \
+            tqdm
+          PATH="$PWD/.tflite_venv/bin:$PATH" .tflite_venv/bin/python -c \
+            "from pathlib import Path; from train_hey_anas import try_convert_tflite; try_convert_tflite(Path('output_model/hey_anas.onnx'), Path('output_model/hey_anas.tflite'), strict=True)"
+          test -f output_model/hey_anas.tflite
 
       - name: Upload trained model artifact
         uses: actions/upload-artifact@v4

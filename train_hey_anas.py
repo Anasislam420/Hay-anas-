@@ -668,12 +668,112 @@ def verify_onnx_model(onnx_path: Path, config: dict) -> None:
     )
 
 
-def try_convert_tflite(onnx_path: Path, tflite_path: Path, train_script: Path | None = None) -> bool:
-    """Attempt best-effort ONNX -> TFLite conversion without failing the build if optional deps are absent."""
+def _verify_tflite_matches_onnx(onnx_path: Path, tflite_path: Path) -> None:
+    """Verify TFLite model shape and numerical parity against ONNX."""
+    import onnxruntime as ort
+
+    try:
+        import tensorflow as tf
+        Interpreter = tf.lite.Interpreter
+    except ImportError:
+        from ai_edge_litert.interpreter import Interpreter
+
+    ort_sess = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+    in_meta = ort_sess.get_inputs()[0]
+    shape = [dim if isinstance(dim, int) and dim > 0 else 1 for dim in in_meta.shape]
+
+    rng = np.random.default_rng(0)
+    sample = rng.normal(size=shape).astype(np.float32)
+    onnx_out = np.asarray(ort_sess.run(None, {in_meta.name: sample})[0])
+
+    interp = Interpreter(model_path=str(tflite_path))
+    interp.allocate_tensors()
+    in_det = interp.get_input_details()[0]
+    out_det = interp.get_output_details()[0]
+    if list(in_det["shape"]) != shape:
+        raise ValueError(f"TFLite input shape {list(in_det['shape'])} != ONNX shape {shape}")
+
+    interp.set_tensor(in_det["index"], sample)
+    interp.invoke()
+    tflite_out = np.asarray(interp.get_tensor(out_det["index"]))
+    max_diff = float(np.max(np.abs(onnx_out - tflite_out)))
+    logger.info(
+        "Verified TFLite model %s (input=%s, output=%s, max_diff=%.6f).",
+        tflite_path.name,
+        list(in_det["shape"]),
+        list(out_det["shape"]),
+        max_diff,
+    )
+    if max_diff > 1e-2:
+        raise ValueError(f"TFLite/ONNX numerical mismatch too large: {max_diff}")
+
+
+def _convert_dnn_onnx_via_tf_keras(onnx_path: Path, tflite_path: Path) -> bool:
+    """Fallback: reconstruct openWakeWord DNN from ONNX weights in tf.keras and export TFLite."""
+    import onnx
+    from onnx import numpy_helper
+    import tensorflow as tf
+
+    model = onnx.load(str(onnx_path))
+    inits = {t.name: numpy_helper.to_array(t) for t in model.graph.initializer}
+    in_shape = [d.dim_value for d in model.graph.input[0].type.tensor_type.shape.dim[1:]]
+
+    # Extract Gemm/MatMul + Add weights and LayerNorm scale/bias in topological order.
+    gemm_layers = []
+    ln_layers = []
+    for node in model.graph.node:
+        if node.op_type == "Gemm":
+            w = inits[node.input[1]]
+            b = inits[node.input[2]] if len(node.input) > 2 else np.zeros(w.shape[0], dtype=np.float32)
+            trans_b = any(a.name == "transB" and a.i == 1 for a in node.attribute)
+            if trans_b:
+                w = w.T
+            gemm_layers.append((w, b))
+        elif node.op_type == "LayerNormalization":
+            scale = inits[node.input[1]]
+            bias = inits[node.input[2]]
+            eps = next((a.f for a in node.attribute if a.name == "epsilon"), 1e-5)
+            ln_layers.append((scale, bias, eps))
+
+    if len(gemm_layers) < 2 or len(ln_layers) != len(gemm_layers) - 1:
+        return False
+
+    inp = tf.keras.Input(shape=tuple(in_shape), dtype=tf.float32)
+    x = tf.keras.layers.Flatten()(inp)
+    for idx, (w, b) in enumerate(gemm_layers[:-1]):
+        dense = tf.keras.layers.Dense(w.shape[1], activation=None)
+        x = dense(x)
+        dense.set_weights([w.astype(np.float32), b.astype(np.float32)])
+        x = tf.keras.layers.ReLU()(x)
+        scale, bias, eps = ln_layers[idx]
+        ln = tf.keras.layers.LayerNormalization(epsilon=eps)
+        x = ln(x)
+        ln.set_weights([scale.astype(np.float32), bias.astype(np.float32)])
+
+    w_last, b_last = gemm_layers[-1]
+    out_dense = tf.keras.layers.Dense(w_last.shape[1], activation="sigmoid")
+    out = out_dense(x)
+    out_dense.set_weights([w_last.astype(np.float32), b_last.astype(np.float32)])
+
+    keras_model = tf.keras.Model(inputs=inp, outputs=out)
+    converter = tf.lite.TFLiteConverter.from_keras_model(keras_model)
+    tflite_bytes = converter.convert()
+    tflite_path.write_bytes(tflite_bytes)
+    logger.info("Converted TFLite model via tf.keras weight transfer: %s", tflite_path)
+    return True
+
+
+def try_convert_tflite(onnx_path: Path, tflite_path: Path, strict: bool = False) -> bool:
+    """Convert ONNX model to TFLite and verify shape & parity against ONNX."""
+    import onnxruntime as ort
+
+    ort_sess = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+    input_name = ort_sess.get_inputs()[0].name
+
     if shutil.which("onnx2tf"):
         with tempfile.TemporaryDirectory() as tmp_dir:
             res = subprocess.run(
-                ["onnx2tf", "-i", str(onnx_path), "-o", tmp_dir, "-osd"],
+                ["onnx2tf", "-i", str(onnx_path), "-o", tmp_dir, "-kat", input_name, "-osd"],
                 capture_output=True,
                 text=True,
             )
@@ -681,6 +781,7 @@ def try_convert_tflite(onnx_path: Path, tflite_path: Path, train_script: Path | 
                 candidates = sorted(Path(tmp_dir).glob("*float32.tflite")) or sorted(Path(tmp_dir).glob("*.tflite"))
                 if candidates:
                     shutil.copy2(candidates[0], tflite_path)
+                    _verify_tflite_matches_onnx(onnx_path, tflite_path)
                     logger.info("Converted TFLite model via onnx2tf: %s", tflite_path)
                     return True
             logger.warning("onnx2tf conversion did not succeed: %s", res.stderr.strip())
@@ -689,10 +790,21 @@ def try_convert_tflite(onnx_path: Path, tflite_path: Path, train_script: Path | 
         from openwakeword.train import convert_onnx_to_tflite
         convert_onnx_to_tflite(str(onnx_path), str(tflite_path))
         if tflite_path.exists():
+            _verify_tflite_matches_onnx(onnx_path, tflite_path)
             logger.info("Converted TFLite model via onnx_tf: %s", tflite_path)
             return True
     except Exception as exc:
-        logger.warning("Skipping .tflite conversion (optional TensorFlow/onnx2tf stack unavailable: %s)", exc)
+        logger.warning("onnx_tf conversion unavailable (%s); trying tf.keras converter...", exc)
+
+    try:
+        if _convert_dnn_onnx_via_tf_keras(onnx_path, tflite_path) and tflite_path.exists():
+            _verify_tflite_matches_onnx(onnx_path, tflite_path)
+            return True
+    except Exception as exc:
+        logger.warning("tf.keras TFLite fallback failed: %s", exc)
+
+    if strict:
+        raise RuntimeError(f"Failed to convert {onnx_path} to {tflite_path}")
     return False
 
 
