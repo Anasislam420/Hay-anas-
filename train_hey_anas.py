@@ -709,7 +709,7 @@ def _verify_tflite_matches_onnx(onnx_path: Path, tflite_path: Path) -> None:
 
 
 def _convert_dnn_onnx_via_tf_keras(onnx_path: Path, tflite_path: Path) -> bool:
-    """Fallback: reconstruct openWakeWord DNN from ONNX weights in tf.keras and export TFLite."""
+    """Reconstruct openWakeWord DNN from ONNX weights in tf.keras and export TFLite."""
     import onnx
     from onnx import numpy_helper
     import tensorflow as tf
@@ -718,9 +718,10 @@ def _convert_dnn_onnx_via_tf_keras(onnx_path: Path, tflite_path: Path) -> bool:
     inits = {t.name: numpy_helper.to_array(t) for t in model.graph.initializer}
     in_shape = [d.dim_value for d in model.graph.input[0].type.tensor_type.shape.dim[1:]]
 
-    # Extract Gemm/MatMul + Add weights and LayerNorm scale/bias in topological order.
     gemm_layers = []
     ln_layers = []
+    seen_ln_keys: set[str] = set()
+
     for node in model.graph.node:
         if node.op_type == "Gemm":
             w = inits[node.input[1]]
@@ -734,8 +735,22 @@ def _convert_dnn_onnx_via_tf_keras(onnx_path: Path, tflite_path: Path) -> bool:
             bias = inits[node.input[2]]
             eps = next((a.f for a in node.attribute if a.name == "epsilon"), 1e-5)
             ln_layers.append((scale, bias, eps))
+        elif node.op_type == "Mul" and len(node.input) >= 2:
+            # PyTorch opset 13 exports nn.LayerNorm as ReduceMean/Sub/Pow/Sqrt/Div -> Mul(weight) -> Add(bias).
+            w_name = next((inp for inp in node.input if inp in inits and inits[inp].ndim == 1), None)
+            if w_name and w_name not in seen_ln_keys:
+                b_name = w_name.replace(".weight", ".bias")
+                if b_name in inits and inits[b_name].shape == inits[w_name].shape:
+                    seen_ln_keys.add(w_name)
+                    ln_layers.append((inits[w_name], inits[b_name], 1e-5))
 
     if len(gemm_layers) < 2 or len(ln_layers) != len(gemm_layers) - 1:
+        logger.warning(
+            "Unexpected DNN structure in %s: %d Gemm layers, %d LayerNorm layers",
+            onnx_path.name,
+            len(gemm_layers),
+            len(ln_layers),
+        )
         return False
 
     inp = tf.keras.Input(shape=tuple(in_shape), dtype=tf.float32)
@@ -744,11 +759,11 @@ def _convert_dnn_onnx_via_tf_keras(onnx_path: Path, tflite_path: Path) -> bool:
         dense = tf.keras.layers.Dense(w.shape[1], activation=None)
         x = dense(x)
         dense.set_weights([w.astype(np.float32), b.astype(np.float32)])
-        x = tf.keras.layers.ReLU()(x)
         scale, bias, eps = ln_layers[idx]
         ln = tf.keras.layers.LayerNormalization(epsilon=eps)
         x = ln(x)
         ln.set_weights([scale.astype(np.float32), bias.astype(np.float32)])
+        x = tf.keras.layers.ReLU()(x)
 
     w_last, b_last = gemm_layers[-1]
     out_dense = tf.keras.layers.Dense(w_last.shape[1], activation="sigmoid")
