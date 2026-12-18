@@ -16,7 +16,7 @@ on:
       steps:
         description: "Training steps"
         required: false
-        default: "10000"
+        default: "25000"
         type: string
 
 jobs:
@@ -82,12 +82,12 @@ jobs:
           python train_hey_anas.py \
             --n-samples "${{ inputs.n_samples || '2000' }}" \
             --n-samples-val "${{ inputs.n_samples_val || '400' }}" \
-            --steps "${{ inputs.steps || '10000' }}"
+            --steps "${{ inputs.steps || '25000' }}"
 
       - name: Convert ONNX model to TFLite (best effort)
         continue-on-error: true
         run: |
-          pip install --quiet "tensorflow-cpu==2.15.1" "tf_keras==2.15.1" onnx2tf onnx-graphsurgeon sng4onnx
+          pip install --quiet "tensorflow-cpu==2.15.1" "tf_keras==2.15.1" onnx2tf onnx-graphsurgeon sng4onnx psutil ai-edge-litert || true
           python -c "from pathlib import Path; from train_hey_anas import try_convert_tflite; try_convert_tflite(Path('output_model/hey_anas.onnx'), Path('output_model/hey_anas.tflite'))"
 
       - name: Upload trained model artifact

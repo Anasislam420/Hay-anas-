@@ -83,7 +83,8 @@ def slice_wav_segments(
     wav_path: Path,
     output_dir: Path,
     prefix: str,
-    min_non_silent_peak: int = 100,
+    min_non_silent_peak: int = 300,
+    min_rms: float = 200.0,
 ) -> list[Path]:
     """Slice a 16 kHz mono WAV into 2-second segments with 50% overlap."""
     try:
@@ -125,7 +126,8 @@ def slice_wav_segments(
     output_dir.mkdir(parents=True, exist_ok=True)
     saved: list[Path] = []
     for idx, seg in enumerate(segments):
-        if int(np.max(np.abs(seg))) < min_non_silent_peak:
+        rms = float(np.sqrt(np.mean(seg.astype(np.float32) ** 2)))
+        if int(np.max(np.abs(seg))) < min_non_silent_peak or rms < min_rms:
             continue
         out_path = output_dir / f"{prefix}_seg{idx:04d}.wav"
         wavfile.write(str(out_path), SAMPLE_RATE, seg)
@@ -306,18 +308,44 @@ def ensure_openwakeword_assets(cache_dir: Path) -> Path:
     return val_fp_path
 
 
+def _make_colored_noise_chunk(rng: np.random.Generator, length: int = SEGMENT_SAMPLES) -> np.ndarray:
+    """Generate a diverse synthetic noise or low-level ambient chunk (int16)."""
+    white = rng.standard_normal(length).astype(np.float32)
+    mode = rng.choice(["silence", "low_hum", "white", "pink", "brown"])
+    if mode == "silence":
+        return np.zeros(length, dtype=np.int16)
+    if mode == "low_hum":
+        amp = float(rng.uniform(20.0, 400.0))
+        return np.clip(white * amp, -32767, 32767).astype(np.int16)
+    if mode == "pink":
+        freqs = np.fft.rfftfreq(length, d=1.0 / SAMPLE_RATE)
+        scale = 1.0 / np.maximum(freqs, 1.0) ** 0.5
+        shaped = np.fft.irfft(np.fft.rfft(white) * scale, n=length)
+    elif mode == "brown":
+        freqs = np.fft.rfftfreq(length, d=1.0 / SAMPLE_RATE)
+        scale = 1.0 / np.maximum(freqs, 1.0)
+        shaped = np.fft.irfft(np.fft.rfft(white) * scale, n=length)
+    else:
+        shaped = white
+    shaped = shaped / (np.max(np.abs(shaped)) + 1e-6)
+    gain = float(rng.uniform(0.02, 0.7)) * 32767.0
+    return np.clip(shaped * gain, -32767, 32767).astype(np.int16)
+
+
 def build_librispeech_features(
     bg_wavs: list[Path],
     out_npy: Path,
-    max_chunks: int = 2400,
+    max_chunks: int = 5000,
+    noise_chunks: int = 1500,
 ) -> Path:
-    """Compute openWakeWord embeddings from LibriSpeech background speech chunks."""
+    """Compute openWakeWord embeddings from LibriSpeech speech + synthetic noise/ambient negatives."""
     if out_npy.exists() and out_npy.stat().st_size > 10_000:
         logger.info("Using cached background features at %s.", out_npy)
         return out_npy
 
     from openwakeword.utils import AudioFeatures
 
+    rng = np.random.default_rng(42)
     chunks: list[np.ndarray] = []
     for wav_path in bg_wavs:
         try:
@@ -330,7 +358,18 @@ def build_librispeech_features(
             audio = audio[:, 0]
         audio = np.asarray(audio, dtype=np.int16)
         for start in range(0, len(audio) - SEGMENT_SAMPLES + 1, SEGMENT_SAMPLES):
-            chunks.append(audio[start:start + SEGMENT_SAMPLES])
+            seg = audio[start:start + SEGMENT_SAMPLES]
+            chunks.append(seg)
+            # Also add a noise-mixed/scaled variant so background model sees noisy acoustic conditions.
+            if len(chunks) < max_chunks and rng.random() < 0.35:
+                noise = _make_colored_noise_chunk(rng)
+                snr_scale = float(rng.uniform(0.15, 0.85))
+                mixed = np.clip(
+                    seg.astype(np.float32) * float(rng.uniform(0.3, 1.0)) + noise.astype(np.float32) * snr_scale,
+                    -32767,
+                    32767,
+                ).astype(np.int16)
+                chunks.append(mixed)
             if len(chunks) >= max_chunks:
                 break
         if len(chunks) >= max_chunks:
@@ -339,15 +378,19 @@ def build_librispeech_features(
     if not chunks:
         raise RuntimeError("No 2-second chunks extracted from LibriSpeech background audio.")
 
+    for _ in range(noise_chunks):
+        chunks.append(_make_colored_noise_chunk(rng))
+    rng.shuffle(chunks)
+
     audio_batch = np.stack(chunks, axis=0)
     ncpu = max(1, (os.cpu_count() or 2) // 2)
     extractor = AudioFeatures(inference_framework="onnx", device="cpu", ncpu=ncpu)
-    logger.info("Computing embeddings for %d LibriSpeech 2s chunks...", len(chunks))
+    logger.info("Computing embeddings for %d diverse negative 2s chunks...", len(chunks))
     features = extractor.embed_clips(audio_batch, batch_size=64, ncpu=ncpu).astype(np.float32)
 
     out_npy.parent.mkdir(parents=True, exist_ok=True)
     np.save(str(out_npy), features)
-    logger.info("Saved LibriSpeech features %s to %s.", features.shape, out_npy)
+    logger.info("Saved LibriSpeech + noise features %s to %s.", features.shape, out_npy)
     return out_npy
 
 
@@ -396,7 +439,7 @@ def write_hey_anas_config(
         "model_type": "dnn",
         "layer_size": 32,
         "steps": steps,
-        "max_negative_weight": 1500,
+        "max_negative_weight": 2000,
         "target_false_positives_per_hour": 0.2,
     }
     config_path.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
@@ -494,6 +537,13 @@ def run_openwakeword_pipeline(
         train_script = Path(openwakeword.__file__).resolve().parent / "train.py"
     if not train_script.exists():
         raise FileNotFoundError(f"Could not find openWakeWord train.py at {train_script}")
+
+    # Upstream openWakeWord sets default="False" (a truthy string) on store_true flags,
+    # which triggers convert_onnx_to_tflite -> ModuleNotFoundError('onnx_tf') even when omitted.
+    train_src = train_script.read_text(encoding="utf-8")
+    if 'default="False"' in train_src:
+        train_script.write_text(train_src.replace('default="False"', "default=False"), encoding="utf-8")
+        logger.info("Patched boolean store_true defaults in %s", train_script)
 
     model_work_dir = work_dir / "hey_anas"
     model_work_dir.mkdir(parents=True, exist_ok=True)
@@ -599,8 +649,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--piper-dir", type=Path, default=Path("piper-sample-generator"))
     parser.add_argument("--n-samples", type=int, default=2000)
     parser.add_argument("--n-samples-val", type=int, default=400)
-    parser.add_argument("--steps", type=int, default=10000)
-    parser.add_argument("--max-librispeech-clips", type=int, default=600)
+    parser.add_argument("--steps", type=int, default=25000)
+    parser.add_argument("--max-librispeech-clips", type=int, default=1200)
     return parser.parse_args()
 
 
