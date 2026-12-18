@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.egg-info/
+
+# Cloned dependencies & caches created during CI/local runs
+openWakeWord/
+piper-sample-generator/
+datasets_cache/
+training_work/
+real_positive_hey_anas/
+real_negative_bengali/
+_tmp_wavs/
+hey_anas_config.yaml
+
+# Keep directory placeholders
+!raw_pos/.gitkeep
+!raw_neg/.gitkeep
+!output_model/.gitkeep

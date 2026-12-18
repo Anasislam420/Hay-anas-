@@ -1,0 +1,98 @@
+name: Train Hey Anas Wake Word
+
+on:
+  workflow_dispatch:
+    inputs:
+      n_samples:
+        description: "Number of synthetic positive/negative clips to generate"
+        required: false
+        default: "2000"
+        type: string
+      n_samples_val:
+        description: "Number of validation clips to generate"
+        required: false
+        default: "400"
+        type: string
+      steps:
+        description: "Training steps"
+        required: false
+        default: "10000"
+        type: string
+
+jobs:
+  train:
+    runs-on: ubuntu-latest
+    env:
+      TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD: "1"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.10
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg espeak-ng libsndfile1
+
+      - name: Clone openWakeWord and piper-sample-generator
+        run: |
+          git clone --depth 1 https://github.com/dscripka/openWakeWord.git ./openWakeWord
+          git clone --depth 1 --branch v2.0.0 https://github.com/rhasspy/piper-sample-generator.git ./piper-sample-generator
+          mkdir -p ./piper-sample-generator/models
+          wget -q -O ./piper-sample-generator/models/en_US-libritts_r-medium.pt \
+            "https://github.com/rhasspy/piper-sample-generator/releases/download/v2.0.0/en_US-libritts_r-medium.pt"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ./openWakeWord --no-deps
+          pip install \
+            "numpy<2.0.0" \
+            "torch==2.5.1" \
+            "torchaudio==2.5.1" \
+            onnxruntime \
+            scikit-learn \
+            scipy \
+            tqdm \
+            "datasets<4.0.0" \
+            "huggingface_hub<1.0.0" \
+            pyyaml \
+            requests \
+            soundfile \
+            onnx \
+            "torchinfo==1.8.0" \
+            "torchmetrics==1.2.0" \
+            "speechbrain==0.5.14" \
+            "audiomentations==0.33.0" \
+            "torch-audiomentations==0.11.0" \
+            "acoustics==0.2.6" \
+            "mutagen==1.47.0" \
+            "pronouncing==0.2.0" \
+            "deep-phonemizer==0.0.19" \
+            "piper-phonemize==1.1.0" \
+            webrtcvad
+
+      - name: Run Hey Anas training pipeline
+        run: |
+          python train_hey_anas.py \
+            --n-samples "${{ inputs.n_samples || '2000' }}" \
+            --n-samples-val "${{ inputs.n_samples_val || '400' }}" \
+            --steps "${{ inputs.steps || '10000' }}"
+
+      - name: Convert ONNX model to TFLite (best effort)
+        continue-on-error: true
+        run: |
+          pip install --quiet "tensorflow-cpu==2.15.1" "tf_keras==2.15.1" onnx2tf onnx-graphsurgeon sng4onnx
+          python -c "from pathlib import Path; from train_hey_anas import try_convert_tflite; try_convert_tflite(Path('output_model/hey_anas.onnx'), Path('output_model/hey_anas.tflite'))"
+
+      - name: Upload trained model artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hey_anas_model
+          path: output_model/
+          if-no-files-found: error
